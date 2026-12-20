@@ -1,5 +1,5 @@
 import {
-  fotmobFetch,
+  fotmobFetchUrl,
   getPlayerPhotoUrl,
   getTeamLogoUrl,
   setCacheHeaders,
@@ -12,48 +12,55 @@ export default async function handler(req, res) {
   }
 
   const { teamId, flat = '0' } = req.query;
-
   if (!teamId || !/^\d+$/.test(String(teamId))) {
-    return res.status(400).json({
-      error: 'Parameter "teamId" wajib diisi dengan angka (contoh: ?teamId=8650)',
-    });
+    return res.status(400).json({ error: 'Parameter "teamId" wajib angka' });
   }
 
   try {
-    const data = await fotmobFetch(`/teams?id=${encodeURIComponent(teamId)}`);
+    const html = await fotmobFetchUrl(
+      `https://www.fotmob.com/teams/${encodeURIComponent(teamId)}/squad`,
+      { asText: true }
+    );
 
-    const teamName = data?.details?.name || data?.overview?.name || null;
-    // Struktur API FotMob kadang menaruh grup skuad di data.squad.squad atau data.squad
-    const rawGroups = Array.isArray(data?.squad?.squad)
-      ? data.squad.squad
-      : Array.isArray(data?.squad)
-        ? data.squad
-        : [];
-
-    if (!rawGroups.length) {
-      return res.status(404).json({
-        error: 'Data skuad tidak ditemukan untuk teamId tersebut',
-        teamId: String(teamId),
+    const match = html.match(
+      /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/
+    );
+    if (!match) {
+      const blocked = /turnstile|cloudflare/i.test(html);
+      return res.status(blocked ? 403 : 502).json({
+        error: blocked
+          ? 'FotMob meminta verifikasi Cloudflare/Turnstile dari IP Vercel'
+          : 'Data __NEXT_DATA__ tidak ditemukan di halaman skuad',
       });
     }
 
-    const groups = rawGroups.map((group) => {
-      const title = group?.title || 'other';
-      const members = (group?.members || []).map((p) => ({
+    const nextData = JSON.parse(match[1]);
+    const pageProps = nextData?.props?.pageProps || {};
+    const teamData = pageProps?.fallback?.[`team-${teamId}`] || pageProps;
+    const teamName = teamData?.details?.name || teamData?.overview?.name || null;
+
+    const rawGroups = Array.isArray(teamData?.squad?.squad)
+      ? teamData.squad.squad
+      : Array.isArray(teamData?.squad)
+        ? teamData.squad
+        : [];
+
+    if (!rawGroups.length) {
+      return res.status(404).json({ error: 'Data skuad kosong', teamId: String(teamId) });
+    }
+
+    const groups = rawGroups.map((group) => ({
+      group: group?.title || 'other',
+      players: (group?.members || []).map((p) => ({
         id: String(p.id),
         name: p.name,
         shirtNumber: p.shirtNumber ?? null,
         country: p.cname || p.ccode || null,
-        role: p.role?.fallback || p.role?.key || title,
-        height: p.height ?? null,
-        age: p.age ?? null,
+        role: p.role?.fallback || p.role?.key || group?.title || null,
         photoUrl: getPlayerPhotoUrl(p.id),
-      }));
+      })),
+    }));
 
-      return { group: title, count: members.length, players: members };
-    });
-
-    // Cache 24 jam di Vercel Edge
     setCacheHeaders(res, 86400);
 
     if (flat === '1') {
@@ -75,11 +82,6 @@ export default async function handler(req, res) {
     });
   } catch (err) {
     const status = err.name === 'AbortError' ? 504 : err.status || 500;
-    return res.status(status).json({
-      error:
-        err.name === 'AbortError'
-          ? 'Permintaan ke FotMob timeout'
-          : err.message || 'Gagal mengambil data skuad',
-    });
+    return res.status(status).json({ error: err.message });
   }
 }

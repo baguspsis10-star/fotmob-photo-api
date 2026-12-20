@@ -1,5 +1,5 @@
 import {
-  fotmobFetch,
+  fotmobFetchUrl,
   getPlayerPhotoUrl,
   setCacheHeaders,
 } from '../lib/fotmob.js';
@@ -11,16 +11,15 @@ export default async function handler(req, res) {
   }
 
   const { name, team = '', redirect = '0' } = req.query;
-
   if (!name || !String(name).trim()) {
-    return res.status(400).json({
-      error: 'Parameter "name" wajib diisi (contoh: ?name=Alisson+Becker&team=Liverpool)',
-    });
+    return res.status(400).json({ error: 'Parameter "name" wajib diisi' });
   }
 
   try {
-    const query = encodeURIComponent(String(name).trim());
-    const data = await fotmobFetch(`/search/suggest?term=${query}`);
+    const q = encodeURIComponent(String(name).trim());
+    const data = await fotmobFetchUrl(
+      `https://apigw.fotmob.com/searchapi/suggest?term=${q}`
+    );
 
     const groups = Array.isArray(data) ? data : [];
     const playerGroup = groups.find(
@@ -29,29 +28,19 @@ export default async function handler(req, res) {
     const suggestions = playerGroup?.suggestions || [];
 
     if (!suggestions.length) {
-      return res.status(404).json({
-        error: 'Pemain tidak ditemukan di FotMob',
-        query: String(name).trim(),
-      });
+      return res.status(404).json({ error: 'Pemain tidak ditemukan', query: name });
     }
 
-    // Prioritaskan hasil yang cocok dengan nama tim (jika parameter team diisi)
     const teamLower = String(team).trim().toLowerCase();
     const matched = teamLower
-      ? suggestions.find((p) =>
-          (p.teamName || '').toLowerCase().includes(teamLower)
-        ) || suggestions[0]
+      ? suggestions.find((p) => (p.teamName || '').toLowerCase().includes(teamLower)) || suggestions[0]
       : suggestions[0];
 
     const playerId = String(matched.id);
     const photoUrl = getPlayerPhotoUrl(playerId);
 
-    // Cache 7 hari di Vercel Edge karena ID pemain hampir tidak pernah berubah
     setCacheHeaders(res, 604800);
-
-    if (redirect === '1') {
-      return res.redirect(302, photoUrl);
-    }
+    if (redirect === '1') return res.redirect(302, photoUrl);
 
     return res.status(200).json({
       id: playerId,
@@ -61,11 +50,6 @@ export default async function handler(req, res) {
     });
   } catch (err) {
     const status = err.name === 'AbortError' ? 504 : err.status || 500;
-    return res.status(status).json({
-      error:
-        err.name === 'AbortError'
-          ? 'Permintaan ke FotMob timeout'
-          : err.message || 'Gagal mengambil data pemain',
-    });
+    return res.status(status).json({ error: err.message });
   }
 }

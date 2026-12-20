@@ -1,9 +1,47 @@
 import {
   fotmobFetchUrl,
   getPlayerPhotoUrl,
-  getTeamLogoUrl,
   setCacheHeaders,
 } from '../lib/fotmob.js';
+
+async function searchSinglePlayer(name, teamLower) {
+  try {
+    const q = encodeURIComponent(name);
+    const data = await fotmobFetchUrl(
+      `https://apigw.fotmob.com/searchapi/suggest?term=${q}`
+    );
+
+    const suggestGroups = Array.isArray(data?.squadMemberSuggest)
+      ? data.squadMemberSuggest
+      : [];
+
+    const players = suggestGroups
+      .flatMap((group) => group?.options || [])
+      .filter((opt) => opt?.payload?.id && opt?.payload?.isCoach === false)
+      .map((opt) => ({
+        id: String(opt.payload.id),
+        name: String(opt.text || '').split('|')[0].trim(),
+        teamId: opt.payload.teamId ?? null,
+        team: opt.payload.teamName || null,
+      }));
+
+    if (!players.length) return { query: name, id: null, photoUrl: null };
+
+    const matched = teamLower
+      ? players.find((p) => (p.team || '').toLowerCase().includes(teamLower)) || players[0]
+      : players[0];
+
+    return {
+      query: name,
+      id: matched.id,
+      name: matched.name,
+      team: matched.team,
+      photoUrl: getPlayerPhotoUrl(matched.id),
+    };
+  } catch {
+    return { query: name, id: null, photoUrl: null };
+  }
+}
 
 export default async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
@@ -11,77 +49,30 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Gunakan metode GET' });
   }
 
-  const { teamId, flat = '0' } = req.query;
-  if (!teamId || !/^\d+$/.test(String(teamId))) {
-    return res.status(400).json({ error: 'Parameter "teamId" wajib angka' });
-  }
+  const { names = '', team = '' } = req.query;
+  const nameList = String(names)
+    .split(',')
+    .map((n) => n.trim())
+    .filter(Boolean)
+    .slice(0, 35); // batas maksimal 35 pemain per request biar aman di Vercel
 
-  try {
-    const html = await fotmobFetchUrl(
-      `https://www.fotmob.com/teams/${encodeURIComponent(teamId)}/squad`,
-      { asText: true }
-    );
-
-    const match = html.match(
-      /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/
-    );
-    if (!match) {
-      const blocked = /turnstile|cloudflare/i.test(html);
-      return res.status(blocked ? 403 : 502).json({
-        error: blocked
-          ? 'FotMob meminta verifikasi Cloudflare/Turnstile dari IP Vercel'
-          : 'Data __NEXT_DATA__ tidak ditemukan di halaman skuad',
-      });
-    }
-
-    const nextData = JSON.parse(match[1]);
-    const pageProps = nextData?.props?.pageProps || {};
-    const teamData = pageProps?.fallback?.[`team-${teamId}`] || pageProps;
-    const teamName = teamData?.details?.name || teamData?.overview?.name || null;
-
-    const rawGroups = Array.isArray(teamData?.squad?.squad)
-      ? teamData.squad.squad
-      : Array.isArray(teamData?.squad)
-        ? teamData.squad
-        : [];
-
-    if (!rawGroups.length) {
-      return res.status(404).json({ error: 'Data skuad kosong', teamId: String(teamId) });
-    }
-
-    const groups = rawGroups.map((group) => ({
-      group: group?.title || 'other',
-      players: (group?.members || []).map((p) => ({
-        id: String(p.id),
-        name: p.name,
-        shirtNumber: p.shirtNumber ?? null,
-        country: p.cname || p.ccode || null,
-        role: p.role?.fallback || p.role?.key || group?.title || null,
-        photoUrl: getPlayerPhotoUrl(p.id),
-      })),
-    }));
-
-    setCacheHeaders(res, 86400);
-
-    if (flat === '1') {
-      const players = groups.flatMap((g) => g.players);
-      return res.status(200).json({
-        teamId: String(teamId),
-        teamName,
-        logoUrl: getTeamLogoUrl(teamId),
-        total: players.length,
-        players,
-      });
-    }
-
-    return res.status(200).json({
-      teamId: String(teamId),
-      teamName,
-      logoUrl: getTeamLogoUrl(teamId),
-      groups,
+  if (!nameList.length) {
+    return res.status(400).json({
+      error: 'Parameter "names" wajib diisi (pisahkan dengan koma)',
+      contoh: '/api/squad?team=Liverpool&names=Alisson Becker,Virgil van Dijk,Florian Wirtz',
     });
-  } catch (err) {
-    const status = err.name === 'AbortError' ? 504 : err.status || 500;
-    return res.status(status).json({ error: err.message });
   }
+
+  const teamLower = String(team).trim().toLowerCase();
+  const players = await Promise.all(
+    nameList.map((name) => searchSinglePlayer(name, teamLower))
+  );
+
+  setCacheHeaders(res, 604800); // cache 7 hari
+
+  return res.status(200).json({
+    team: team || null,
+    total: players.length,
+    players,
+  });
 }

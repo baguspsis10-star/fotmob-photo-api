@@ -4,54 +4,6 @@ import {
   setCacheHeaders,
 } from '../lib/fotmob.js';
 
-function extractPlayers(data) {
-  const results = [];
-
-  function walk(node) {
-    if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) {
-      node.forEach(walk);
-      return;
-    }
-
-    // Cek format suggestion FotMob (apigw / searchapi)
-    const id = node.id ?? node.playerId ?? null;
-    const name = node.name ?? node.title ?? null;
-    const isPlayer =
-      node.type === 'player' ||
-      node.isCoach === false ||
-      node.type === 'squadMember' ||
-      (node.teamName && node.id && !node.ccode);
-
-    if (id && name && isPlayer && typeof name === 'string') {
-      results.push({
-        id: String(id),
-        name,
-        teamName: node.teamName || node.team || null,
-      });
-    }
-
-    // Format squadMemberSuggest: { options: [...] }
-    if (Array.isArray(node.options)) {
-      node.options.forEach((opt) => {
-        const payload = opt?.payload || opt;
-        if (payload?.id && payload?.name && (opt?.type === 'player' || payload?.teamName || node.key === 'squadMemberSuggest')) {
-          results.push({
-            id: String(payload.id),
-            name: payload.name,
-            teamName: payload.teamName || null,
-          });
-        }
-      });
-    }
-
-    Object.values(node).forEach(walk);
-  }
-
-  walk(data);
-  return results;
-}
-
 export default async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'GET') {
@@ -73,20 +25,32 @@ export default async function handler(req, res) {
       return res.status(200).json(data);
     }
 
-    const suggestions = extractPlayers(data);
+    const suggestGroups = Array.isArray(data?.squadMemberSuggest)
+      ? data.squadMemberSuggest
+      : [];
 
-    if (!suggestions.length) {
+    const players = suggestGroups
+      .flatMap((group) => group?.options || [])
+      .filter((opt) => opt?.payload?.id && opt?.payload?.isCoach === false)
+      .map((opt) => ({
+        id: String(opt.payload.id),
+        name: String(opt.text || '').split('|')[0].trim(),
+        teamId: opt.payload.teamId ?? null,
+        team: opt.payload.teamName || null,
+        score: opt.score ?? 0,
+      }));
+
+    if (!players.length) {
       return res.status(404).json({
         error: 'Pemain tidak ditemukan',
-        query: name,
-        tip: 'Tambahkan &debug=1 untuk melihat struktur JSON asli',
+        query: String(name).trim(),
       });
     }
 
     const teamLower = String(team).trim().toLowerCase();
     const matched = teamLower
-      ? suggestions.find((p) => (p.teamName || '').toLowerCase().includes(teamLower)) || suggestions[0]
-      : suggestions[0];
+      ? players.find((p) => (p.team || '').toLowerCase().includes(teamLower)) || players[0]
+      : players[0];
 
     const photoUrl = getPlayerPhotoUrl(matched.id);
 
@@ -96,7 +60,8 @@ export default async function handler(req, res) {
     return res.status(200).json({
       id: matched.id,
       name: matched.name,
-      team: matched.teamName,
+      team: matched.team,
+      teamId: matched.teamId,
       photoUrl,
     });
   } catch (err) {
